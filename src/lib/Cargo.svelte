@@ -1,5 +1,12 @@
 <script lang="ts">
   import { T, useTask } from '@threlte/core';
+  import {
+    BufferAttribute,
+    BufferGeometry,
+    DoubleSide,
+    Mesh,
+    MeshBasicMaterial,
+  } from 'three';
   import { axialToWorld } from './hex';
 
   let {
@@ -8,15 +15,63 @@
     tileSize = 1,
     tileHeight = 0.4,
     scale = 1,
+    showWake = false,
     onclick,
+    onAnimate,
+    forwardX,
+    forwardZ,
+    forceForward = false,
   }: {
     q?: number;
     r?: number;
     tileSize?: number;
     tileHeight?: number;
     scale?: number;
+    showWake?: boolean;
     onclick?: () => void;
+    onAnimate?: (x: number, z: number, rotY: number) => void;
+    forwardX?: number;
+    forwardZ?: number;
+    forceForward?: boolean;
   } = $props();
+
+  // Bigger wake than the warship — cargo ships are wider and heavier, leaving
+  // a more pronounced foam trail. Geometry's front edge sits at z=0 (mesh-
+  // local) and back tip at z=1.45; the mesh is positioned at z=0.95 (just
+  // past the hull stern at z=0.9) so the wake's front stays at world z=0.95
+  // regardless of pulse animation. Animating scale.z stretches only the back,
+  // never letting the wake creep into the hull when it shrinks.
+  const wakeGeometry = (() => {
+    const geo = new BufferGeometry();
+    geo.setAttribute(
+      'position',
+      new BufferAttribute(
+        new Float32Array([
+          -0.28, 0, 0,
+          0.28, 0, 0,
+          0, 0, 1.45,
+        ]),
+        3
+      )
+    );
+    return geo;
+  })();
+  const wakeMaterial = new MeshBasicMaterial({
+    color: '#e8eef2',
+    transparent: true,
+    opacity: 0.6,
+    depthWrite: false,
+    depthTest: false, // adjacent wave peaks don't occlude foam
+    side: DoubleSide, // visible from either winding
+  });
+  // Per-ship ref so we can pulse the wake every frame. Cargo wakes pulse
+  // slower and a bit more amply than warships' to match their heavier feel.
+  let wakeRef = $state.raw<Mesh | undefined>(undefined);
+  const WAKE_PULSE_FREQ = 1.7;
+  const WAKE_LEN_BASE = 1.0;
+  const WAKE_LEN_AMP = 0.22;
+  const WAKE_OPACITY_BASE = 0.6;
+  const WAKE_OPACITY_AMP = 0.2;
 
   const target = $derived(axialToWorld(q, r, tileSize));
   const baseY = $derived(tileHeight + 0.10);
@@ -25,13 +80,24 @@
   let currentX = $state(target.x);
   // svelte-ignore state_referenced_locally
   let currentZ = $state(target.z);
-  let currentRotY = $state(0);
+  // svelte-ignore state_referenced_locally
+  let currentRotY = $state(
+    forwardX !== undefined && forwardZ !== undefined
+      ? Math.atan2(-forwardX, -forwardZ)
+      : 0
+  );
   let bobY = $state(0);
   let roll = $state(0);
 
-  // Cargo is slower than warships and bobs more sluggishly (heavier, fully laden).
-  const SPEED = 1.2;
+  // Speed unified with Warship.svelte so the convoy advances cohesively
+  // (everyone in formation arrives at their next hex together). Bob/roll
+  // params remain slower/heavier to keep the cargo's "ponderous" feel.
+  const SPEED = 2.0;
   const ROT_LERP = 5;
+  // Enderezamiento (post-arrival bow alignment) — see Warship.svelte. Cargos
+  // are heavier so their settle is even slower than a warship's.
+  const STRAIGHTEN_LERP = 0.8;
+  const STRAIGHTEN_EPS = 0.02;
   const EPS = 0.001;
   const BOB_AMP = 0.05;
   const BOB_FREQ = 0.9;
@@ -50,23 +116,49 @@
     const dz = target.z - currentZ;
     const dist = Math.hypot(dx, dz);
 
-    if (dist <= EPS) {
-      if (currentX !== target.x || currentZ !== target.z) {
-        currentX = target.x;
-        currentZ = target.z;
-      }
-      return;
+    // Travel toward target.
+    if (dist > EPS) {
+      const step = Math.min(SPEED * delta, dist);
+      currentX += (dx / dist) * step;
+      currentZ += (dz / dist) * step;
+    } else if (currentX !== target.x || currentZ !== target.z) {
+      currentX = target.x;
+      currentZ = target.z;
     }
 
-    const step = Math.min(SPEED * delta, dist);
-    currentX += (dx / dist) * step;
-    currentZ += (dz / dist) * step;
-
-    const targetRot = Math.atan2(-dx, -dz);
+    // Rotation priority: forced > motion > rest > hold (see Warship.svelte
+    // for the rationale; same behavior here so the whole fleet ends every
+    // move pointing the same way).
+    let targetRot = currentRotY;
+    const hasForward = forwardX !== undefined && forwardZ !== undefined;
+    if (forceForward && hasForward) {
+      targetRot = Math.atan2(-forwardX!, -forwardZ!);
+    } else if (dist > EPS) {
+      targetRot = Math.atan2(-dx, -dz);
+    } else if (hasForward) {
+      targetRot = Math.atan2(-forwardX!, -forwardZ!);
+    }
     let diff = targetRot - currentRotY;
     while (diff > Math.PI) diff -= 2 * Math.PI;
     while (diff < -Math.PI) diff += 2 * Math.PI;
-    currentRotY += diff * Math.min(delta * ROT_LERP, 1);
+    const isStraightening =
+      dist <= EPS && hasForward && Math.abs(diff) > STRAIGHTEN_EPS;
+    const rotLerp = isStraightening ? STRAIGHTEN_LERP : ROT_LERP;
+    currentRotY += diff * Math.min(delta * rotLerp, 1);
+
+    // Wake pulse: slower and ampler than warships' to match the cargo's
+    // heavier feel. Hidden during enderezamiento (no thrust → no wake).
+    if (wakeRef && showWake) {
+      if (isStraightening) {
+        wakeMaterial.opacity = 0;
+      } else {
+        const pulse = Math.sin(elapsed * WAKE_PULSE_FREQ + phase);
+        wakeRef.scale.z = WAKE_LEN_BASE + WAKE_LEN_AMP * pulse;
+        wakeMaterial.opacity = WAKE_OPACITY_BASE + WAKE_OPACITY_AMP * pulse;
+      }
+    }
+
+    onAnimate?.(currentX, currentZ, currentRotY);
   });
 
   function handleClick(e: { stopPropagation?: () => void }) {
@@ -142,4 +234,18 @@
     <T.CylinderGeometry args={[0.022, 0.022, 0.45, 6]} />
     <T.MeshStandardMaterial color="#2a2a2a" flatShading />
   </T.Mesh>
+
+  <!-- Foam wake (only visible while underway during cruise). Positioned just
+       past the stern (hull ends at z=0.9) and below the hull (hull bottom
+       ≈ y=-0.10) so the pulse animation stretches only the back tip and the
+       wake never overlaps the visible hull on shrink phases. -->
+  {#if showWake}
+    <T.Mesh
+      bind:ref={wakeRef}
+      geometry={wakeGeometry}
+      material={wakeMaterial}
+      position={[0, -0.11, 0.95]}
+      renderOrder={1}
+    />
+  {/if}
 </T.Group>

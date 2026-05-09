@@ -11,9 +11,11 @@ export type HexCell = {
 
 const SQRT3 = Math.sqrt(3);
 
-// Three.js CylinderGeometry(_, _, _, 6) places its first vertex on +Z, producing a
-// pointy-top hex (vertices N/S, flat edges E/W) when viewed top-down from +Y.
-// This is the matching axial-to-world layout for pointy-top hexes.
+// Pointy-top hex layout: each hex has pointy vertices at +Z/-Z (top/bottom in
+// world XZ) and flat edges at left/right. In iso NE view this projects to
+// vertices at upper-right/lower-left on screen and flat sides at upper-left/
+// lower-right diagonals. The Board's CylinderGeometry default (first vertex
+// on +Z) matches this layout so adjacent flat-sides meet without gaps.
 export function axialToWorld(q: number, r: number, size = 1): { x: number; z: number } {
   return {
     x: size * SQRT3 * (q + r / 2),

@@ -52,7 +52,9 @@
   let hoveredIdx = $state(-1);
 
   // Shared geometry + material — one of each across all instances. This is
-  // the core of the InstancedMesh win: 1 draw call instead of N.
+  // the core of the InstancedMesh win: 1 draw call instead of N. The default
+  // CylinderGeometry has its first vertex at +Z, giving pointy-top orientation
+  // that matches the axialToWorld pointy-top spacing.
   const geometry = $derived(new CylinderGeometry(tileSize, tileSize, TILE_HEIGHT, 6));
   // Flat 2D hex outline as a closed Line2 polyline. Using LineGeometry instead
   // of plain BufferGeometry because we want fat lines (pixel-thick), which
@@ -140,16 +142,8 @@
       inst.setMatrixAt(i, dummy.matrix);
     }
     inst.instanceMatrix.needsUpdate = true;
-    // Keep the bounding sphere in sync with the per-instance positions. Three.js
-    // raycasting tests this sphere first as an early-out; without recomputing,
-    // the sphere stays at its initial (identity-matrix) state covering only
-    // the origin hex, so hover/click on faraway hexes silently misses.
     inst.computeBoundingSphere();
 
-    // Outlines sit a hair above the TOP face of the cylinder. Cylinder is
-    // centered at y = height/2 + wave; top is at height + wave; outline at
-    // height + wave + OUTLINE_LIFT to avoid z-fighting now that depth test
-    // is on. The ship lives well above this so it occludes correctly.
     if (hoveredCell && hoverEdgesRef) {
       hoverEdgesRef.position.y =
         hoveredCell.height + OUTLINE_LIFT + waveAt(hoveredCell.x, hoveredCell.z);
@@ -217,6 +211,7 @@
   onpointerleave={onPointerLeave}
   onclick={onClick}
 />
+
 
 {#if hoveredCell}
   <T

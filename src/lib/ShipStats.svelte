@@ -6,6 +6,9 @@
 
   const stats = $derived(SHIP_CLASS_STATS[ship.shipClass]);
   const fuelPct = $derived((ship.fuel / stats.fuelMax) * 100);
+  const cargoFuelPct = $derived(
+    stats.cargoFuelMax > 0 ? (ship.cargoFuel / stats.cargoFuelMax) * 100 : 0
+  );
   const hpPct = $derived((ship.hp / stats.hpMax) * 100);
 
   const classLabel: Record<Ship['shipClass'], string> = {
@@ -13,7 +16,13 @@
     frigate: 'Fragata',
     corvette: 'Corbeta',
     cargo: 'Carguero',
+    tanker: 'Petrolero',
   };
+  // Fuel ticks down in fractional amounts (0.5, 0.3 per turn etc.) so raw
+  // floats can read like "99.4999999". Round for display only — the
+  // underlying ship.fuel keeps full precision.
+  const fuelDisplay = $derived(Math.round(ship.fuel * 10) / 10);
+  const cargoFuelDisplay = $derived(Math.round(ship.cargoFuel * 10) / 10);
 </script>
 
 <div class="stats-panel" role="status">
@@ -23,12 +32,22 @@
   </div>
 
   <div class="stat-row">
-    <span class="stat-label">Combustible</span>
-    <span class="stat-value">{ship.fuel}/{stats.fuelMax}</span>
+    <span class="stat-label">{stats.cargoFuelMax > 0 ? 'Combustible propio' : 'Combustible'}</span>
+    <span class="stat-value">{fuelDisplay}/{stats.fuelMax}</span>
   </div>
   <div class="stat-bar">
     <div class="stat-bar-fill fuel" style="width: {fuelPct}%"></div>
   </div>
+
+  {#if stats.cargoFuelMax > 0}
+    <div class="stat-row">
+      <span class="stat-label">Combustible repartible</span>
+      <span class="stat-value">{cargoFuelDisplay}/{stats.cargoFuelMax}</span>
+    </div>
+    <div class="stat-bar">
+      <div class="stat-bar-fill cargo-fuel" style="width: {cargoFuelPct}%"></div>
+    </div>
+  {/if}
 
   <div class="stat-row">
     <span class="stat-label">Vida</span>
@@ -127,6 +146,9 @@
   }
   .stat-bar-fill.fuel {
     background: linear-gradient(90deg, #d4a017, #f5c542);
+  }
+  .stat-bar-fill.cargo-fuel {
+    background: linear-gradient(90deg, #2e7a8a, #4fb0c4);
   }
   .stat-bar-fill.hp {
     background: linear-gradient(90deg, #c43838, #e85a5a);
