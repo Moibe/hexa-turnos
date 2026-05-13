@@ -49,6 +49,19 @@ export type Ship = {
   // every ship; surface ships simply ignore them.
   submerged: boolean;
   periscopeUp: boolean;
+  // Optional per-ship resting facing. When both are defined, the bow points
+  // toward `axialToWorld(facingDq, facingDr)` at rest instead of the global
+  // convoy heading. Set by the "Girar" action (submarines only today; any
+  // class could in principle use it). Persists across moves so a sub keeps
+  // its chosen heading until the player rotates it again.
+  facingDq?: number;
+  facingDr?: number;
+  // Counter of consecutive own-turns the ship has spent facing OFF the
+  // convoy heading. Increments at the start of each such turn and triggers
+  // a one-hex backward drift when it crosses a small threshold — a mild
+  // detether penalty for not pulling weight in the convoy direction. Resets
+  // when the ship realigns or when the drift fires.
+  offHeadingTurns: number;
 };
 
 export type ShipClassStats = {
@@ -65,7 +78,12 @@ export type ShipClassStats = {
   // four runs ~20,000 t — a tunable strategic objective.
   tonnageInitial: number;
   depthChargesInitial: number;
-  moveRange: number; // hexes per turn
+  moveRange: number; // hexes per turn (surfaced for subs, default for others)
+  // Optional submerged move range. Submarines have TWO advance budgets: a
+  // longer one surfaced (diesel engines, full speed) and a shorter one
+  // submerged (battery-only electric power). Non-sub classes leave this
+  // unset and fall back to `moveRange`.
+  moveRangeSubmerged?: number;
   detectionRange: number; // hexes (sonar/radar)
   visualScale: number; // mesh scale relative to destroyer baseline (1.0)
   // Fuel consumption per turn. `fuelCruise` is the passive draw every ship
@@ -166,6 +184,7 @@ export const SHIP_CLASS_STATS: Record<ShipClass, ShipClassStats> = {
     tonnageInitial: 0,
     depthChargesInitial: 0,
     moveRange: 2,
+    moveRangeSubmerged: 1,
     detectionRange: 3,
     visualScale: 0.95,
     fuelCruise: 0.4,
@@ -182,7 +201,11 @@ export const SHIP_CLASS_STATS: Record<ShipClass, ShipClassStats> = {
     hpMax: 65,
     tonnageInitial: 0,
     depthChargesInitial: 0,
-    moveRange: 2,
+    // Slightly deeper surfaced range than the Type VII to reflect the
+    // bigger fuel tank + sustained ocean cruise; same battery range
+    // submerged (both U-boat batteries put out similar electric speed).
+    moveRange: 3,
+    moveRangeSubmerged: 1,
     detectionRange: 3,
     visualScale: 1.05,
     fuelCruise: 0.5,
@@ -222,5 +245,6 @@ export function createShip(opts: {
     isAdrift: false,
     submerged: opts.submerged ?? false,
     periscopeUp: opts.periscopeUp ?? false,
+    offHeadingTurns: 0,
   };
 }

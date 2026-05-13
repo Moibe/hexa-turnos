@@ -30,6 +30,11 @@
     // doesn't kick up surface foam). Parent typically passes this as
     // `fuel > 0` so a dead-in-the-water sub also loses its wake.
     showWake = false,
+    // When false, the wake also disappears while the sub is STATIONARY.
+    // Parent passes `false` when the sub has been turned away from the
+    // convoy heading — a sub idling sideways isn't pushing water forward,
+    // so the foam trail should vanish until it starts moving again.
+    wakeWhenStatic = true,
     onclick,
     onAnimate,
     forwardX,
@@ -44,6 +49,7 @@
     submerged?: boolean;
     periscopeUp?: boolean;
     showWake?: boolean;
+    wakeWhenStatic?: boolean;
     onclick?: () => void;
     onAnimate?: (x: number, z: number, rotY: number) => void;
     forwardX?: number;
@@ -215,19 +221,42 @@
       bubbleMeshRef.instanceMatrix.needsUpdate = true;
     }
 
-    // Wake animation — only when surfaced. Mirrors Warship's pulse + fade-in
-    // logic so a sub that just emerged builds its foam trail gradually
-    // rather than snapping the wake to full opacity.
+    // Wake animation — only when surfaced. Three visual states:
+    //   1. Straightening (post-arrival bow alignment) → wake hidden, full reset.
+    //   2. Stationary and turned off convoy heading → SMALL wake on the
+    //      sub's LEFT FLANK (local -X). The mesh is rotated 90° so its
+    //      tip extends leftward instead of trailing astern — reads as a
+    //      faint side-trail from a sub making sideways headway.
+    //   3. Moving OR stationary-on-heading → full pulsing wake at the
+    //      stern with fade-in buildup (a sub that just emerged ramps its
+    //      foam gradually).
+    // Position / rotation / scale are all set imperatively below so the
+    // mesh seamlessly snaps between the two layouts.
     if (wakeRef && showWake && !submerged) {
+      const stoppedFacingOff = dist <= EPS && !wakeWhenStatic;
       if (isStraightening) {
         wakeBuildup = 0;
         wakeMaterial.opacity = 0;
       } else {
         wakeBuildup += (1 - wakeBuildup) * Math.min(WAKE_BUILDUP_RATE * delta, 1);
         const pulse = Math.sin(elapsed * WAKE_PULSE_FREQ + phase);
-        wakeRef.scale.z = WAKE_LEN_BASE + WAKE_LEN_AMP * pulse;
-        wakeMaterial.opacity =
-          (WAKE_OPACITY_BASE + WAKE_OPACITY_AMP * pulse) * wakeBuildup;
+        const lenZ = WAKE_LEN_BASE + WAKE_LEN_AMP * pulse;
+        const op = WAKE_OPACITY_BASE + WAKE_OPACITY_AMP * pulse;
+        if (stoppedFacingOff) {
+          // Side wake: anchored just past the hull's left edge (X=-0.22 is
+          // slightly outside hull radius 0.18) at the sub's midpoint
+          // (Z=0). Rotation -π/2 around Y rotates the mesh so the tip
+          // extends in -X (leftward) instead of +Z (astern).
+          wakeRef.position.set(-0.22, 0.05, 0);
+          wakeRef.rotation.y = -Math.PI / 2;
+          wakeRef.scale.set(0.5, 1, lenZ * 0.4);
+          wakeMaterial.opacity = op * wakeBuildup * 0.5;
+        } else {
+          wakeRef.position.set(0, 0.05, 0.80);
+          wakeRef.rotation.y = 0;
+          wakeRef.scale.set(1, 1, lenZ);
+          wakeMaterial.opacity = op * wakeBuildup;
+        }
       }
     }
 
@@ -349,14 +378,15 @@
     </T.Mesh>
   {/if}
 
-  <!-- Surfaced wake. Hull stern at z=0.75; wake front anchored at z=0.80
-       (just past stern) so scale.z stretches only the tail. -->
+  <!-- Surfaced wake. Position / rotation / scale are all set imperatively
+       in useTask (see the wake animation block) so the mesh can swap
+       between the default stern layout and the side-flank layout used
+       when the sub is stationary off-heading. -->
   {#if !submerged && showWake}
     <T.Mesh
       bind:ref={wakeRef}
       geometry={wakeGeometry}
       material={wakeMaterial}
-      position={[0, 0.05, 0.80]}
       renderOrder={1}
     />
   {/if}

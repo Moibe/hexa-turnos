@@ -10,7 +10,7 @@
   import ImpactRing from '$lib/ImpactRing.svelte';
   import ShipStats from '$lib/ShipStats.svelte';
   import { worldToAxial, axialRound, axialToWorld } from '$lib/hex';
-  import { canShipMove, findPath, getReachableHexes, shipMoveRange } from '$lib/rules';
+  import { canShipMove, findPath, getReachableHexes, HEX_NEIGHBORS, shipMoveRange } from '$lib/rules';
   import type { Axial } from '$lib/hex';
   import { createShip, SHIP_CLASS_STATS, type Ship } from '$lib/ship';
   import { untrack } from 'svelte';
@@ -20,7 +20,7 @@
   // shows but the ctx menu is suppressed — the cycle is for skimming through
   // the fleet, not for issuing orders. Clicking the ship on the map switches
   // to the normal selection (mode=null → menu opens).
-  type ShipMode = null | 'move' | 'action' | 'wait' | 'load' | 'browse';
+  type ShipMode = null | 'move' | 'action' | 'wait' | 'load' | 'browse' | 'turn';
 
   const ZOOM = 45;
   const TILE_SIZE = 1;
@@ -193,29 +193,46 @@
   });
 
   // Hexes occupied by ships OTHER than the selected one (own hex doesn't
-  // block its own movement options). Submerged submarines DON'T contribute
-  // to this set — they ghost beneath the surface, so other ships can route
-  // over them, end a move on their hex, or drift through without ramming.
+  // block its own movement options). "Occupied" is LAYER-RELATIVE: only
+  // ships in the same layer as the selected ship count as blockers. So a
+  // submerged sub sees only other submerged subs as obstacles, and a
+  // surface ship sees only other surface ships — different layers ghost
+  // past each other in either direction. With no selection there's no
+  // movement happening, so the set stays empty (falls back gracefully).
   const occupiedByOthers = $derived.by(() => {
     const set = new Set<string>();
+    if (!selectedShip) return set;
     for (const s of ships) {
       if (s.id === selectedShipId) continue;
-      if (s.submerged) continue;
+      if (s.submerged !== selectedShip.submerged) continue;
       set.add(s.q + ',' + s.r);
     }
     return set;
   });
 
-  // Reachable hexes are only highlighted in 'move' mode and exclude tiles
-  // already occupied by other ships.
+  // Reachable hexes are highlighted in 'move' or 'turn' mode. Move shows
+  // the full BFS-reachable set (range-bounded, blocked by same-layer ships).
+  // Turn shows just the six neighbor hexes — they're directions, not
+  // destinations, so occupancy is irrelevant and the player can pick any
+  // of the six even if another ship sits on that hex.
   const reachableHexes = $derived.by(() => {
-    if (mode !== 'move' || !selectedShip) return new Set<string>();
-    const reach = getReachableHexes(
-      { q: selectedShip.q, r: selectedShip.r },
-      shipMoveRange(selectedShip),
-      occupiedByOthers
-    );
-    return new Set(reach.map((h) => h.q + ',' + h.r));
+    if (!selectedShip) return new Set<string>();
+    if (mode === 'move') {
+      const reach = getReachableHexes(
+        { q: selectedShip.q, r: selectedShip.r },
+        shipMoveRange(selectedShip),
+        occupiedByOthers
+      );
+      return new Set(reach.map((h) => h.q + ',' + h.r));
+    }
+    if (mode === 'turn') {
+      const set = new Set<string>();
+      for (const [dq, dr] of HEX_NEIGHBORS) {
+        set.add((selectedShip.q + dq) + ',' + (selectedShip.r + dr));
+      }
+      return set;
+    }
+    return new Set<string>();
   });
 
   // Resolve a ship's CURRENT visual position. Falls back to the axial target
@@ -227,8 +244,12 @@
     return { x: a.x, z: a.z };
   }
 
+  // The ctx menu surfaces both the main action menu (mode=null) and the
+  // Acción submenu (mode='action'). The screen-position derivation is the
+  // same for both — only the rendered contents change.
   const menuScreen = $derived.by(() => {
-    if (!cam || !selectedShip || mode !== null) return null;
+    if (!cam || !selectedShip) return null;
+    if (mode !== null && mode !== 'action') return null;
     void camTick;
     const wp = visualPos(selectedShip);
     cam.updateMatrixWorld(true);
@@ -450,9 +471,54 @@
     // more than a few pixels between down and up, treat it as a pan and ignore.
     if (dragDistance > CLICK_THRESHOLD_PX) return;
 
-    // If a ship lives on the clicked hex, that's a ship-selection action: select
-    // it (or toggle off if it was already selected). Switching from one ship to
-    // another goes through this same path.
+    // While in TURN mode, the click commits a new resting facing if it
+    // landed on one of the 6 neighbor hexes. Otherwise no-op — right-click
+    // is the cancel path.
+    if (mode === 'turn' && selectedShip) {
+      const dq = q - selectedShip.q;
+      const dr = r - selectedShip.r;
+      const isNeighborDir = HEX_NEIGHBORS.some(
+        ([d, e]) => d === dq && e === dr
+      );
+      if (isNeighborDir) {
+        selectedShip.facingDq = dq;
+        selectedShip.facingDr = dr;
+        deselect();
+      }
+      return;
+    }
+
+    // While in MOVE mode, the click is always treated as a destination commit
+    // — not as a "select that ship" gesture. This is critical for cross-layer
+    // moves: a submerged sub destined for a hex that has a surface ship on
+    // top of it would otherwise have its click hijacked into selecting the
+    // surface ship. canShipMove (which is layer-aware) is the single source
+    // of truth for whether the hex is reachable.
+    if (mode === 'move' && selectedShip) {
+      if (canShipMove(selectedShip, { q, r }, ships)) {
+        const path = findPath(
+          { q: selectedShip.q, r: selectedShip.r },
+          { q, r },
+          occupiedByOthers,
+          shipMoveRange(selectedShip)
+        );
+        if (path && path.length > 0) {
+          const [first, ...rest] = path;
+          selectedShip.q = first.q;
+          selectedShip.r = first.r;
+          if (rest.length > 0) {
+            shipPaths = { ...shipPaths, [selectedShip.id]: rest };
+          }
+          consumeManeuver(selectedShip.id, path.length);
+        }
+        deselect();
+      }
+      // Out-of-range clicks while in move mode are a no-op — force the
+      // player to either commit to a reachable hex or right-click to cancel.
+      return;
+    }
+
+    // Not in move mode: ship-at-hex clicks act as selection / toggle.
     const shipAtHex = ships.find((s) => s.q === q && s.r === r);
     if (shipAtHex) {
       if (selectedShipId === shipAtHex.id) {
@@ -467,41 +533,8 @@
       return;
     }
 
-    if (!selectedShip) return; // clicked empty hex with nothing selected → no-op
-
-    // Click on an empty hex while a ship is selected:
-    //   - Move mode + reachable → execute the move (and deselect).
-    //   - Move mode + out-of-range → no-op (force the player to commit; they
-    //     can right-click to abort the move action).
-    //   - Menu open (mode=null) → cancel: clicking outside the ship closes it.
-    if (mode === 'move') {
-      if (canShipMove(selectedShip, { q, r }, ships)) {
-        const path = findPath(
-          { q: selectedShip.q, r: selectedShip.r },
-          { q, r },
-          occupiedByOthers,
-          shipMoveRange(selectedShip)
-        );
-        // canShipMove already verified a path exists — this is just the
-        // type-narrowing guard.
-        if (path && path.length > 0) {
-          // Ship visits the first waypoint immediately (its q/r are the
-          // CURRENT visual target the renderer chases); the rest is queued
-          // and consumed in handleShipAnimate as the ship arrives at each
-          // intermediate hex. Fuel is billed for the FULL path so detours
-          // through occupied territory cost more than direct routes.
-          const [first, ...rest] = path;
-          selectedShip.q = first.q;
-          selectedShip.r = first.r;
-          if (rest.length > 0) {
-            shipPaths = { ...shipPaths, [selectedShip.id]: rest };
-          }
-          consumeManeuver(selectedShip.id, path.length);
-        }
-        deselect();
-      }
-      return;
-    }
+    if (!selectedShip) return; // empty hex, nothing selected → no-op
+    // Selected + menu open + clicked empty hex → close the menu.
     deselect();
   }
 
@@ -513,8 +546,36 @@
   function pickMode(next: ShipMode) {
     if (next === 'move') {
       mode = 'move';
+    } else if (next === 'action') {
+      // Opens the action submenu (Sumergir/Emerger for subs today; will
+      // host more actions as they're added). The submenu reuses the same
+      // ctx-menu chrome and screen position.
+      mode = 'action';
+    } else if (next === 'turn') {
+      // Lets the player pick one of the 6 neighbor hexes as the sub's new
+      // resting heading. Hides the main menu (similar to 'move' mode) and
+      // highlights the 6 directions on the board.
+      mode = 'turn';
     }
-    // 'action' / 'wait' / 'load' are no-ops for now — menu stays open.
+    // 'wait' / 'load' are still no-ops for now — menu stays open.
+  }
+
+  // True iff the currently selected ship is a submarine of either class.
+  // Drives the dynamic Acción → Sumergir/Emerger label in the ctx menu.
+  const isSubmarine = $derived(
+    selectedShip !== null &&
+      (selectedShip.shipClass === 'submarine' ||
+        selectedShip.shipClass === 'submarineIx')
+  );
+
+  // Toggle the selected submarine between surfaced and submerged. Closes
+  // the menu after committing so the visual change is immediately readable
+  // without the ctx menu in the way. The hex-occupancy and movement
+  // budgets recompute automatically from the new `submerged` state.
+  function toggleSubmerged() {
+    if (!selectedShip || !isSubmarine) return;
+    selectedShip.submerged = !selectedShip.submerged;
+    deselect();
   }
 
   // "Elegir Barco": cycle through the fleet, selecting each ship in turn so
@@ -562,8 +623,11 @@
   function nextTurn() {
     if (turnQueue.length === 0) return;
     if (turnIndex >= turnQueue.length) {
-      // Round complete — reshuffle for the next round so the order isn't
-      // memorizable. Bump the round counter so the UI reflects it.
+      // Round complete — apply all queued adrift movements in a single
+      // simultaneous beat (looks like a "tick" of the world), then
+      // reshuffle for the next round so order isn't memorizable. Bump the
+      // round counter so the UI reflects it.
+      applyEndOfRoundDrifts();
       turnQueue = shuffle(ships.map((s) => s.id));
       turnIndex = 0;
       roundNumber++;
@@ -574,15 +638,11 @@
     selectedShipId = id;
     const ship = ships.find((s) => s.id === id);
 
-    // "Desatado" (out of fuel): the ship can't keep station with the convoy,
-    // so each time its turn comes up it drifts one hex AGAINST the convoy
-    // heading — that's how a static fleet visually simulates being left
-    // behind. No menu opens (it has no propulsion to issue orders to) and
-    // no cruise is paid (the tanks are already empty).
+    // Fuel-out ships have no propulsion to command, so their turn is a
+    // viewing-only stop — stats panel up, no menu, no cruise. The actual
+    // backward drift is deferred to the end-of-round sweep so all adrift
+    // movement happens simultaneously (see applyEndOfRoundDrifts).
     if (ship && ship.fuel <= 0) {
-      driftBackward(ship);
-      // Browse mode keeps the stats panel up so the player sees WHY this
-      // ship just slid backward, without the action menu appearing.
       mode = 'browse';
       return;
     }
@@ -594,6 +654,36 @@
     // closes the menu without ordering anything, the ship still burned fuel
     // keeping pace with the convoy this turn.
     consumeCruise(id);
+  }
+
+  // Fires ONCE when a round completes (just before reshuffling the queue
+  // for the next round). All adriftable ships drift in the same beat — a
+  // single visible "tick" of the world rather than scattered drift events
+  // across individual turns. Fuel-out ships drift every round; off-heading
+  // ships accumulate a counter and drift only on threshold cross.
+  const OFF_HEADING_DRIFT_THRESHOLD = 3;
+  function applyEndOfRoundDrifts() {
+    for (const ship of ships) {
+      if (ship.fuel <= 0) {
+        driftBackward(ship);
+        continue;
+      }
+      const isOffside =
+        ship.facingDq !== undefined &&
+        ship.facingDr !== undefined &&
+        (ship.facingDq !== CONVOY_HEADING.dq ||
+          ship.facingDr !== CONVOY_HEADING.dr);
+      if (isOffside) {
+        ship.offHeadingTurns += 1;
+        if (ship.offHeadingTurns >= OFF_HEADING_DRIFT_THRESHOLD) {
+          ship.offHeadingTurns = 0;
+          driftBackward(ship);
+        }
+      } else {
+        // Realigned mid-round (or never was offside) → counter clears.
+        ship.offHeadingTurns = 0;
+      }
+    }
   }
 
   // Active impact effects (expanding rings on the water). Each entry has a
@@ -668,10 +758,15 @@
   function driftBackward(ship: Ship, intensity = 1.6) {
     const tq = ship.q - CONVOY_HEADING.dq;
     const tr = ship.r - CONVOY_HEADING.dr;
-    // Submerged subs DON'T count as blockers — the adrift hull passes
-    // above them. They neither get rammed nor stop the drift.
+    // Blockers are LAYER-RELATIVE: a surface adrift ship only rams other
+    // surface ships; a submerged adrift sub only rams other submerged subs.
+    // Cross-layer pairs ghost past each other in either direction.
     const blocker = ships.find(
-      (s) => s.id !== ship.id && !s.submerged && s.q === tq && s.r === tr
+      (s) =>
+        s.id !== ship.id &&
+        s.submerged === ship.submerged &&
+        s.q === tq &&
+        s.r === tr
     );
     if (blocker) {
       // Chain push branch.
@@ -708,12 +803,15 @@
     if (!blocker) {
       const nextQ = tq - CONVOY_HEADING.dq;
       const nextR = tr - CONVOY_HEADING.dr;
-      // Submerged subs are invisible to the first-touch detection too —
-      // they don't trigger the dramatic shockwave when an adrift ship
-      // glides up next to their hex.
+      // Layer-relative neighbor detection: a cross-layer ship sitting on
+      // the trailing hex doesn't count as first-touch (they're in different
+      // dimensions). Only same-layer pairs can shockwave each other.
       const neighbor = ships.find(
         (s) =>
-          s.id !== ship.id && !s.submerged && s.q === nextQ && s.r === nextR
+          s.id !== ship.id &&
+          s.submerged === ship.submerged &&
+          s.q === nextQ &&
+          s.r === nextR
       );
       if (neighbor) {
         const pairKey = ship.id + '->' + neighbor.id;
@@ -794,6 +892,8 @@
       {selectedR}
       {reachableHexes}
       interactive={!orbiting}
+      reachableTint={mode === 'turn' ? '#072b46' : '#ffd700'}
+      reachableLerp={mode === 'turn' ? 0.6 : 0.3}
       onTileClick={handleTileClick}
     />
     <!-- Foam-streak particle field. Drifts opposite to CONVOY_HEADING_WORLD
@@ -808,6 +908,14 @@
       radius={28}
     />
     {#each ships as ship (ship.id)}
+      {@const forward =
+        ship.facingDq !== undefined && ship.facingDr !== undefined
+          ? axialToWorld(ship.facingDq, ship.facingDr, TILE_SIZE)
+          : CONVOY_HEADING_WORLD}
+      {@const facingMatchesConvoy =
+        ship.facingDq === undefined ||
+        (ship.facingDq === CONVOY_HEADING.dq &&
+          ship.facingDr === CONVOY_HEADING.dr)}
       {#if ship.shipClass === 'submarine'}
         <Submarine
           q={ship.q}
@@ -817,10 +925,11 @@
           submerged={ship.submerged}
           periscopeUp={ship.periscopeUp}
           showWake={ship.fuel > 0}
+          wakeWhenStatic={facingMatchesConvoy}
           onclick={() => handleShipClick(ship.id)}
           onAnimate={(x, z) => handleShipAnimate(ship.id, x, z)}
-          forwardX={CONVOY_HEADING_WORLD.x}
-          forwardZ={CONVOY_HEADING_WORLD.z}
+          forwardX={forward.x}
+          forwardZ={forward.z}
           forceForward={ship.isAdrift}
         />
       {:else if ship.shipClass === 'submarineIx'}
@@ -832,10 +941,11 @@
           submerged={ship.submerged}
           periscopeUp={ship.periscopeUp}
           showWake={ship.fuel > 0}
+          wakeWhenStatic={facingMatchesConvoy}
           onclick={() => handleShipClick(ship.id)}
           onAnimate={(x, z) => handleShipAnimate(ship.id, x, z)}
-          forwardX={CONVOY_HEADING_WORLD.x}
-          forwardZ={CONVOY_HEADING_WORLD.z}
+          forwardX={forward.x}
+          forwardZ={forward.z}
           forceForward={ship.isAdrift}
         />
       {:else if ship.shipClass === 'tanker'}
@@ -847,8 +957,8 @@
           showWake={ship.fuel > 0}
           onclick={() => handleShipClick(ship.id)}
           onAnimate={(x, z) => handleShipAnimate(ship.id, x, z)}
-          forwardX={CONVOY_HEADING_WORLD.x}
-          forwardZ={CONVOY_HEADING_WORLD.z}
+          forwardX={forward.x}
+          forwardZ={forward.z}
           forceForward={ship.isAdrift}
         />
       {:else if ship.shipClass === 'cargo'}
@@ -860,8 +970,8 @@
           showWake={ship.fuel > 0}
           onclick={() => handleShipClick(ship.id)}
           onAnimate={(x, z) => handleShipAnimate(ship.id, x, z)}
-          forwardX={CONVOY_HEADING_WORLD.x}
-          forwardZ={CONVOY_HEADING_WORLD.z}
+          forwardX={forward.x}
+          forwardZ={forward.z}
           forceForward={ship.isAdrift}
         />
       {:else}
@@ -873,8 +983,8 @@
           showWake={ship.fuel > 0}
           onclick={() => handleShipClick(ship.id)}
           onAnimate={(x, z) => handleShipAnimate(ship.id, x, z)}
-          forwardX={CONVOY_HEADING_WORLD.x}
-          forwardZ={CONVOY_HEADING_WORLD.z}
+          forwardX={forward.x}
+          forwardZ={forward.z}
           forceForward={ship.isAdrift}
         />
       {/if}
@@ -943,11 +1053,42 @@
     style="left: {menuScreen.sx + 30}px; top: {menuScreen.sy - 70}px;"
     role="menu"
   >
+    <!-- Main menu: always rendered while there's a selection + menu mode.
+         Submenus open as separate cards instead of replacing this one (so
+         the parent action stays visible / clickable for context). "Girar"
+         is sub-only — it lets the player pick one of the six neighbor
+         hexes as the sub's new resting heading. -->
     <button onclick={() => pickMode('move')}>Mover</button>
-    <button onclick={() => pickMode('action')}>Acción</button>
+    {#if isSubmarine}
+      <button onclick={() => pickMode('turn')}>Girar</button>
+    {/if}
+    <button
+      class:active={mode === 'action'}
+      onclick={() => pickMode('action')}
+    >Acción</button>
     <button onclick={() => pickMode('wait')}>Esperar</button>
     <button onclick={() => pickMode('load')}>Cargar</button>
   </div>
+  {#if mode === 'action'}
+    <!-- Acción submenu — separate floating card. Anchored just past the
+         main menu's right edge, with its top aligned to the Acción button
+         row. The +145 horizontal offset (down from a literal main-menu
+         width of ~160px) lets the submenu slightly overlap the parent so
+         their rounded corners disappear into each other and the two cards
+         read as pegged together instead of having a visible gap. -->
+    <div
+      class="ctx-menu submenu"
+      style="left: {menuScreen.sx + 30 + 145}px; top: {menuScreen.sy - 70 + 37}px;"
+      role="menu"
+    >
+      {#if isSubmarine && selectedShip}
+        <button onclick={toggleSubmerged}>
+          {selectedShip.submerged ? 'Emerger' : 'Sumergir'}
+        </button>
+      {/if}
+      <button class="back" onclick={() => (mode = null)}>← Atrás</button>
+    </div>
+  {/if}
 {/if}
 
 <style>
@@ -1113,6 +1254,24 @@
   }
   .ctx-menu button:active {
     background: rgba(255, 215, 0, 0.22);
+  }
+  /* Parent action that's currently showing its submenu — same look as
+     :hover so the user instantly reads "this one opened the next card". */
+  .ctx-menu button.active {
+    background: rgba(255, 215, 0, 0.18);
+    border-color: rgba(255, 215, 0, 0.6);
+  }
+  /* Back / navigation item in submenus — dimmer so it doesn't compete with
+     the real actions above it. */
+  .ctx-menu button.back {
+    color: rgba(255, 215, 0, 0.55);
+    margin-top: 4px;
+    border-top: 1px solid rgba(255, 215, 0, 0.18);
+    border-radius: 0 0 4px 4px;
+    padding-top: 10px;
+  }
+  .ctx-menu button.back:hover {
+    color: #ffd700;
   }
   .ship-label {
     position: fixed;

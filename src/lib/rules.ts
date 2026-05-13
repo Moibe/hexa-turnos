@@ -14,8 +14,10 @@ export function hexDistance(a: Axial, b: Axial): number {
   return (Math.abs(ax - bx) + Math.abs(ay - by) + Math.abs(az - bz)) / 2;
 }
 
-// 6 axial neighbors for pointy-top hex grids.
-const HEX_NEIGHBORS: ReadonlyArray<readonly [number, number]> = [
+// 6 axial neighbors for pointy-top hex grids. Exported so the UI layer
+// (page.svelte) can highlight all neighbors when picking a "Girar" facing,
+// and to keep this list as a single source of truth.
+export const HEX_NEIGHBORS: ReadonlyArray<readonly [number, number]> = [
   [+1, 0], [-1, 0], [0, +1], [0, -1], [+1, -1], [-1, +1],
 ];
 
@@ -101,19 +103,27 @@ export function findPath(
 }
 
 export function shipMoveRange(ship: Ship): number {
-  return SHIP_CLASS_STATS[ship.shipClass].moveRange;
+  const stats = SHIP_CLASS_STATS[ship.shipClass];
+  // Submarines have two budgets: surfaced (diesel, longer) vs submerged
+  // (battery, shorter). Other classes don't define moveRangeSubmerged and
+  // always use the single `moveRange`.
+  if (ship.submerged && stats.moveRangeSubmerged !== undefined) {
+    return stats.moveRangeSubmerged;
+  }
+  return stats.moveRange;
 }
 
-// A ship can move to `to` if there's an UNBLOCKED path of length ≤ moveRange
-// (surface ships block intermediate hexes — no ghosting through allies).
-// Submerged submarines are EXCLUDED from the blocker set: any ship can route
-// over a sub that's hiding below the waterline, and even land on its hex.
+// A ship can move to `to` if there's an UNBLOCKED path of length ≤ moveRange.
+// "Blocked" is layer-relative: only ships in the SAME layer as the mover
+// count as blockers. Surface ships block other surface ships; submerged
+// subs block other submerged subs. Different layers ghost past each other
+// — a submerged sub can move under a surface ship and vice versa.
 export function canShipMove(ship: Ship, to: Axial, allShips: Ship[] = []): boolean {
   if (ship.q === to.q && ship.r === to.r) return false;
   const occupied = new Set<string>();
   for (const s of allShips) {
     if (s.id === ship.id) continue;
-    if (s.submerged) continue;
+    if (s.submerged !== ship.submerged) continue;
     occupied.add(s.q + ',' + s.r);
   }
   if (occupied.has(to.q + ',' + to.r)) return false;

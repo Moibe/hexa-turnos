@@ -27,6 +27,16 @@
     // otherwise sweep the cursor across many cells, each at a different
     // wave-phase Y, making the gold outline bounce around.
     interactive = true,
+    // Color the reachable hexes are tinted toward (lerped with the cell's
+    // base ocean color). Defaults to gold for "move"; the page passes a
+    // dark navy when in "turn" mode so the two highlight states don't get
+    // confused with each other on the board.
+    reachableTint = '#ffd700',
+    // How strongly the tint dominates the base ocean color (0..1). A
+    // higher value yields a more saturated highlight — useful when the
+    // tint is dark, since dark colors at low lerp values look almost
+    // identical to the base ocean.
+    reachableLerp = 0.3,
     onTileClick,
   }: {
     centerQ?: number;
@@ -38,6 +48,8 @@
     selectedR?: number | null;
     reachableHexes?: Set<string>;
     interactive?: boolean;
+    reachableTint?: string;
+    reachableLerp?: number;
     onTileClick?: (q: number, r: number) => void;
   } = $props();
 
@@ -160,12 +172,18 @@
     }
   });
 
+  // Reuses one Color across re-renders. Reassigned via .set() inside the
+  // effect when reachableTint changes — cheaper than allocating new Colors.
+  const reachableThreeColor = new Color();
+
   // Per-instance colors. Runs only when cells / selection / reachable set
   // change, NOT every frame. Selected = solid gold, reachable = base tile
-  // color tinted toward gold, otherwise the deterministic ocean blue.
+  // color tinted toward `reachableTint` at `reachableLerp` weight,
+  // otherwise the deterministic ocean blue.
   $effect(() => {
     const inst = instancedRef;
     if (!inst) return;
+    reachableThreeColor.set(reachableTint);
     for (let i = 0; i < cells.length; i++) {
       const cell = cells[i];
       const isSelected = cell.q === selectedQ && cell.r === selectedR;
@@ -173,7 +191,7 @@
       if (isSelected) {
         inst.setColorAt(i, goldColor);
       } else if (isReachable) {
-        tmpColor.set(cell.color).lerp(goldColor, 0.3);
+        tmpColor.set(cell.color).lerp(reachableThreeColor, reachableLerp);
         inst.setColorAt(i, tmpColor);
       } else {
         tmpColor.set(cell.color);

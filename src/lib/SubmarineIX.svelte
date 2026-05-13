@@ -21,6 +21,10 @@
     submerged = false,
     periscopeUp = false,
     showWake = false,
+    // See Submarine.svelte for the rule: false suppresses wake while
+    // stationary (parent passes false when the sub is turned off the
+    // convoy heading).
+    wakeWhenStatic = true,
     onclick,
     onAnimate,
     forwardX,
@@ -35,6 +39,7 @@
     submerged?: boolean;
     periscopeUp?: boolean;
     showWake?: boolean;
+    wakeWhenStatic?: boolean;
     onclick?: () => void;
     onAnimate?: (x: number, z: number, rotY: number) => void;
     forwardX?: number;
@@ -200,16 +205,30 @@
       bubbleMeshRef.instanceMatrix.needsUpdate = true;
     }
 
+    // See Submarine.svelte for the three-state rationale and the side
+    // wake's positioning math. Hull is wider (radius 0.20) so the side
+    // anchor moves slightly further out at X=-0.24.
     if (wakeRef && showWake && !submerged) {
+      const stoppedFacingOff = dist <= EPS && !wakeWhenStatic;
       if (isStraightening) {
         wakeBuildup = 0;
         wakeMaterial.opacity = 0;
       } else {
         wakeBuildup += (1 - wakeBuildup) * Math.min(WAKE_BUILDUP_RATE * delta, 1);
         const pulse = Math.sin(elapsed * WAKE_PULSE_FREQ + phase);
-        wakeRef.scale.z = WAKE_LEN_BASE + WAKE_LEN_AMP * pulse;
-        wakeMaterial.opacity =
-          (WAKE_OPACITY_BASE + WAKE_OPACITY_AMP * pulse) * wakeBuildup;
+        const lenZ = WAKE_LEN_BASE + WAKE_LEN_AMP * pulse;
+        const op = WAKE_OPACITY_BASE + WAKE_OPACITY_AMP * pulse;
+        if (stoppedFacingOff) {
+          wakeRef.position.set(-0.24, 0.05, 0);
+          wakeRef.rotation.y = -Math.PI / 2;
+          wakeRef.scale.set(0.5, 1, lenZ * 0.4);
+          wakeMaterial.opacity = op * wakeBuildup * 0.5;
+        } else {
+          wakeRef.position.set(0, 0.05, 1.05);
+          wakeRef.rotation.y = 0;
+          wakeRef.scale.set(1, 1, lenZ);
+          wakeMaterial.opacity = op * wakeBuildup;
+        }
       }
     }
 
@@ -356,13 +375,14 @@
     </T.Mesh>
   {/if}
 
-  <!-- Surfaced wake. Stern at z=1.0; wake anchored at z=1.05. -->
+  <!-- Surfaced wake. Position / rotation / scale set imperatively in
+       useTask so the mesh swaps between default stern layout and side
+       flank layout. -->
   {#if !submerged && showWake}
     <T.Mesh
       bind:ref={wakeRef}
       geometry={wakeGeometry}
       material={wakeMaterial}
-      position={[0, 0.05, 1.05]}
       renderOrder={1}
     />
   {/if}
