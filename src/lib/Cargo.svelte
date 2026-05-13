@@ -60,9 +60,12 @@
     color: '#e8eef2',
     transparent: true,
     opacity: 0.6,
+    // depthTest on so other ships occlude our foam (transparent bucket
+    // renders after opaque ships regardless of renderOrder). See
+    // Warship.svelte for the full rationale.
     depthWrite: false,
-    depthTest: false, // adjacent wave peaks don't occlude foam
-    side: DoubleSide, // visible from either winding
+    depthTest: true,
+    side: DoubleSide,
   });
   // Per-ship ref so we can pulse the wake every frame. Cargo wakes pulse
   // slower and a bit more amply than warships' to match their heavier feel.
@@ -72,6 +75,10 @@
   const WAKE_LEN_AMP = 0.22;
   const WAKE_OPACITY_BASE = 0.6;
   const WAKE_OPACITY_AMP = 0.2;
+  // Wake-buildup factor — see Warship.svelte. Slower than warship's because
+  // a heavier merchant takes longer to churn up a visible trail.
+  let wakeBuildup = 1;
+  const WAKE_BUILDUP_RATE = 0.9;
 
   const target = $derived(axialToWorld(q, r, tileSize));
   const baseY = $derived(tileHeight + 0.10);
@@ -150,11 +157,14 @@
     // heavier feel. Hidden during enderezamiento (no thrust → no wake).
     if (wakeRef && showWake) {
       if (isStraightening) {
+        wakeBuildup = 0;
         wakeMaterial.opacity = 0;
       } else {
+        wakeBuildup += (1 - wakeBuildup) * Math.min(WAKE_BUILDUP_RATE * delta, 1);
         const pulse = Math.sin(elapsed * WAKE_PULSE_FREQ + phase);
         wakeRef.scale.z = WAKE_LEN_BASE + WAKE_LEN_AMP * pulse;
-        wakeMaterial.opacity = WAKE_OPACITY_BASE + WAKE_OPACITY_AMP * pulse;
+        wakeMaterial.opacity =
+          (WAKE_OPACITY_BASE + WAKE_OPACITY_AMP * pulse) * wakeBuildup;
       }
     }
 
@@ -236,15 +246,15 @@
   </T.Mesh>
 
   <!-- Foam wake (only visible while underway during cruise). Positioned just
-       past the stern (hull ends at z=0.9) and below the hull (hull bottom
-       ≈ y=-0.10) so the pulse animation stretches only the back tip and the
-       wake never overlaps the visible hull on shrink phases. -->
+       past the stern (hull ends at z=0.9). Y lifted to +0.05 so the world
+       height clears the wave-crest max — see Warship.svelte for the
+       depthTest rationale. -->
   {#if showWake}
     <T.Mesh
       bind:ref={wakeRef}
       geometry={wakeGeometry}
       material={wakeMaterial}
-      position={[0, -0.11, 0.95]}
+      position={[0, 0.05, 0.95]}
       renderOrder={1}
     />
   {/if}

@@ -22,6 +22,11 @@
     selectedQ = null as number | null,
     selectedR = null as number | null,
     reachableHexes = new Set<string>(),
+    // When false, hover tracking is suppressed and any active hover is
+    // cleared. Used while the camera is orbiting: the middle-drag would
+    // otherwise sweep the cursor across many cells, each at a different
+    // wave-phase Y, making the gold outline bounce around.
+    interactive = true,
     onTileClick,
   }: {
     centerQ?: number;
@@ -32,6 +37,7 @@
     selectedQ?: number | null;
     selectedR?: number | null;
     reachableHexes?: Set<string>;
+    interactive?: boolean;
     onTileClick?: (q: number, r: number) => void;
   } = $props();
 
@@ -183,6 +189,10 @@
   };
 
   function onPointerMove(e: PointerLike) {
+    // Ignore hover updates while the parent has gated interactivity (e.g.
+    // during camera orbit). Without this, sweeping the cursor across cells
+    // during a middle-drag would re-target the gold outline every frame.
+    if (!interactive) return;
     const idx = e.instanceId;
     if (idx === undefined) return;
     if (idx !== hoveredIdx) hoveredIdx = idx;
@@ -191,6 +201,13 @@
   function onPointerLeave() {
     hoveredIdx = -1;
   }
+
+  // When interactivity gets gated off mid-hover (orbit starts while the
+  // cursor sits on a tile), clear the hover state so the outline disappears
+  // immediately rather than freezing on its last cell.
+  $effect(() => {
+    if (!interactive) hoveredIdx = -1;
+  });
 
   function onClick(e: PointerLike) {
     const idx = e.instanceId;

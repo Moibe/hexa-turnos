@@ -17,6 +17,8 @@
     corvette: 'Corbeta',
     cargo: 'Carguero',
     tanker: 'Petrolero',
+    submarine: 'Submarino Tipo VII',
+    submarineIx: 'Submarino Tipo IX',
   };
   // Fuel ticks down in fractional amounts (0.5, 0.3 per turn etc.) so raw
   // floats can read like "99.4999999". Round for display only — the
@@ -68,6 +70,13 @@
     <span class="stat-label">Cargas explosivas</span>
     <span class="stat-value">{ship.depthCharges}</span>
   </div>
+
+  {#if stats.tonnageInitial > 0}
+    <div class="stat-row">
+      <span class="stat-label">Tonelaje</span>
+      <span class="stat-value">{ship.tonnage.toLocaleString('es-MX')} t</span>
+    </div>
+  {/if}
 
   <div class="stat-row stat-row-meta">
     <span class="stat-label">Rango / Detección</span>

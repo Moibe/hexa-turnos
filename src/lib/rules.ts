@@ -105,13 +105,15 @@ export function shipMoveRange(ship: Ship): number {
 }
 
 // A ship can move to `to` if there's an UNBLOCKED path of length ≤ moveRange
-// (other ships block intermediate hexes — no ghosting through allies). The
-// destination itself must also be empty.
+// (surface ships block intermediate hexes — no ghosting through allies).
+// Submerged submarines are EXCLUDED from the blocker set: any ship can route
+// over a sub that's hiding below the waterline, and even land on its hex.
 export function canShipMove(ship: Ship, to: Axial, allShips: Ship[] = []): boolean {
   if (ship.q === to.q && ship.r === to.r) return false;
   const occupied = new Set<string>();
   for (const s of allShips) {
     if (s.id === ship.id) continue;
+    if (s.submerged) continue;
     occupied.add(s.q + ',' + s.r);
   }
   if (occupied.has(to.q + ',' + to.r)) return false;

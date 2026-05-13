@@ -4,6 +4,10 @@
   import Warship from '$lib/Warship.svelte';
   import Cargo from '$lib/Cargo.svelte';
   import Tanker from '$lib/Tanker.svelte';
+  import Submarine from '$lib/Submarine.svelte';
+  import SubmarineIX from '$lib/SubmarineIX.svelte';
+  import OceanCurrents from '$lib/OceanCurrents.svelte';
+  import ImpactRing from '$lib/ImpactRing.svelte';
   import ShipStats from '$lib/ShipStats.svelte';
   import { worldToAxial, axialRound, axialToWorld } from '$lib/hex';
   import { canShipMove, findPath, getReachableHexes, shipMoveRange } from '$lib/rules';
@@ -20,9 +24,36 @@
 
   const ZOOM = 45;
   const TILE_SIZE = 1;
-  const TILT = Math.sqrt(3);
-  const SQRT2 = Math.SQRT2;
   const CLICK_THRESHOLD_PX = 5;
+
+  // Camera orbit: the user can hold middle-mouse and drag to rotate around
+  // the current pan target. yaw is the azimuth around +Y (0 = looking toward
+  // -Z); pitch is the elevation above the horizon (π/2 = straight down). The
+  // defaults below reproduce the original iso-NE view exactly (cam offset
+  // (+20, +20, +20) from target → yaw=π/4, pitch=atan(1/√2)≈35.26°, radius
+  // 20·√3) so the game looks identical at boot.
+  const ORBIT_RADIUS = 20 * Math.sqrt(3);
+  // Clamp pitch away from the poles. The lower bound was raised from the
+  // mathematically safe ~10° to a gameplay-comfortable ~26°: below that the
+  // camera shows the horizon edge of the hex disc (the world stops looking
+  // like an ocean and starts looking like a tray) and the projected y=0
+  // viewport balloons fast enough to brush against MAX_INSTANCES. The upper
+  // bound (~85°) keeps the camera shy of straight-down where the pan basis
+  // collapses and the rotation axis becomes meaningless.
+  const PITCH_MIN = 0.45; // ~25.8°
+  const PITCH_MAX = Math.PI / 2 - 0.08; // ~85.4°
+  const ORBIT_SENSITIVITY = 0.0055; // rad per pixel of middle-drag
+  const DEFAULT_YAW = Math.PI / 4;
+  const DEFAULT_PITCH = Math.atan(1 / Math.SQRT2);
+  let yaw = $state(DEFAULT_YAW);
+  let pitch = $state(DEFAULT_PITCH);
+
+  function resetView() {
+    yaw = DEFAULT_YAW;
+    pitch = DEFAULT_PITCH;
+    panX = 0;
+    panZ = 0;
+  }
 
   // Convoy heading direction (in axial). Fixed: in world it's (+X, -Z) which
   // projects to upper-right on screen under the iso NE camera. Used to set the
@@ -54,7 +85,40 @@
     // Fleet oiler — sits inside the cargo rhombus (between the convoy center
     // and the south flank) so it's the one shielded asset, like real escort
     // doctrine kept the irreplaceable tanker.
-    createShip({ id: 'tanker-1', name: 'RFA Pegasus', shipClass: 'tanker', q: 1, r: 1 }),
+    // TEMP: starting fuel forced to 1 to test the out-of-fuel drift mechanic
+    // in a few presses instead of ~125 rounds. Restore to default (omit
+    // `fuel`) once the behavior is validated.
+    createShip({ id: 'tanker-1', name: 'RFA Pegasus', shipClass: 'tanker', q: 1, r: 1, fuel: 1 }),
+    // Two enemy U-boats placed outside the convoy formation so both
+    // submarine states are visible at boot: one surfaced (full silhouette
+    // + conning tower), one submerged with the periscope up (the player
+    // should see only a translucent dark shape + bubbles + a periscope
+    // mast poking above the water).
+    createShip({ id: 'u-47', name: 'U-47', shipClass: 'submarine', q: 7, r: -3 }),
+    createShip({
+      id: 'u-99',
+      name: 'U-99',
+      shipClass: 'submarine',
+      q: -6,
+      r: 5,
+      submerged: true,
+      periscopeUp: true,
+    }),
+    // Two Type IX U-boats — the long-range ocean-going variant. One
+    // surfaced so the deck gun and bigger silhouette are visible at
+    // boot; one fully submerged WITHOUT periscope so we can confirm the
+    // "ghost passes underneath" rule (other ships can move through its
+    // hex; an adrift ship won't ram it).
+    createShip({ id: 'u-505', name: 'U-505', shipClass: 'submarineIx', q: 8, r: 2 }),
+    createShip({
+      id: 'u-156',
+      name: 'U-156',
+      shipClass: 'submarineIx',
+      q: -2,
+      r: -2,
+      submerged: true,
+      periscopeUp: false,
+    }),
   ]);
   let selectedShipId = $state<string | null>(null);
   // Sub-state of "selected": null = ctx menu open, 'move' = picking destination.
@@ -82,22 +146,42 @@
 
   function handleShipAnimate(id: string, x: number, z: number) {
     shipPositions[id] = { x, z };
-    const path = shipPaths[id];
-    if (!path || path.length === 0) return;
     const ship = ships.find((s) => s.id === id);
     if (!ship) return;
     const target = axialToWorld(ship.q, ship.r, TILE_SIZE);
-    if (Math.hypot(x - target.x, z - target.z) > ARRIVAL_EPS) return;
-    // Arrived at current waypoint — pop the next one off the queue.
-    const next = path[0];
-    ship.q = next.q;
-    ship.r = next.r;
-    if (path.length === 1) {
-      const { [id]: _done, ...rest } = shipPaths;
-      shipPaths = rest;
-    } else {
-      shipPaths = { ...shipPaths, [id]: path.slice(1) };
+    const arrived = Math.hypot(x - target.x, z - target.z) <= ARRIVAL_EPS;
+    if (!arrived) return;
+
+    // Flush any impacts queued for this ship's arrival. Drift impacts are
+    // tied to the rammer landing in its destination hex — firing them now
+    // (rather than the moment q,r mutated) keeps the shockwave synced with
+    // the ship visually coming to rest.
+    const pending = pendingImpacts[id];
+    if (pending && pending.length > 0) {
+      for (const p of pending) {
+        spawnImpact(p.x, p.z, p.intensity);
+      }
+      const { [id]: _flushed, ...rest } = pendingImpacts;
+      pendingImpacts = rest;
     }
+
+    // Arrived at current target hex. If there are more waypoints queued,
+    // advance to the next; otherwise the ship is fully at rest and we clear
+    // any drift flag set by driftBackward.
+    const path = shipPaths[id];
+    if (path && path.length > 0) {
+      const next = path[0];
+      ship.q = next.q;
+      ship.r = next.r;
+      if (path.length === 1) {
+        const { [id]: _done, ...rest } = shipPaths;
+        shipPaths = rest;
+      } else {
+        shipPaths = { ...shipPaths, [id]: path.slice(1) };
+      }
+      return;
+    }
+    if (ship.isAdrift) ship.isAdrift = false;
   }
   // Highlight the selected ship's hex via the existing Board API (q/r based).
   const selectedQ = $derived(selectedShip ? selectedShip.q : null);
@@ -108,12 +192,16 @@
     return axialRound(q, r);
   });
 
-  // Hexes occupied by ships OTHER than the selected one (own hex doesn't block
-  // its own movement options).
+  // Hexes occupied by ships OTHER than the selected one (own hex doesn't
+  // block its own movement options). Submerged submarines DON'T contribute
+  // to this set — they ghost beneath the surface, so other ships can route
+  // over them, end a move on their hex, or drift through without ramming.
   const occupiedByOthers = $derived.by(() => {
     const set = new Set<string>();
     for (const s of ships) {
-      if (s.id !== selectedShipId) set.add(s.q + ',' + s.r);
+      if (s.id === selectedShipId) continue;
+      if (s.submerged) continue;
+      set.add(s.q + ',' + s.r);
     }
     return set;
   });
@@ -177,16 +265,31 @@
     return labels;
   });
 
-  function calcRadius(width: number, height: number): number {
+  // Worst-case XZ extent of a screen pixel depends on pitch: 1 vertical
+  // pixel on screen → 1/(ZOOM·sin(pitch)) world units on the y=0 plane. So
+  // when the user tilts the camera closer to horizontal, we have to grow
+  // the board radius or the player will see edges of the world.
+  //
+  // The +3 safety margin covers two slop factors the simple diagonal calc
+  // misses: (a) the buildBoard region is a hexagonal disc, not a square, so
+  // the corners of the visible viewport can poke past the disc edge; (b) at
+  // arbitrary yaw the WIDEST screen direction can align with the disc's
+  // narrowest axis. Three extra rings is cheap (InstancedMesh) and visibly
+  // eliminates the edges that the orange-→ now blue background would have
+  // otherwise revealed at oblique camera angles.
+  function calcRadius(width: number, height: number, pitchRad: number): number {
     const wScreen = width / ZOOM;
-    const hScreen = (height / ZOOM) * TILT;
+    const hScreen = (height / ZOOM) / Math.max(0.1, Math.sin(pitchRad));
     const halfDiagonal = Math.sqrt(wScreen * wScreen + hScreen * hScreen) / 2;
-    return Math.ceil(halfDiagonal / (1.5 * TILE_SIZE)) + 1;
+    return Math.ceil(halfDiagonal / (1.5 * TILE_SIZE)) + 3;
   }
 
   $effect(() => {
+    // Re-derive radius whenever pitch or the window size changes. Pitch
+    // matters because a flatter view sees farther across the XZ plane.
+    void pitch;
     const update = () => {
-      radius = calcRadius(window.innerWidth, window.innerHeight);
+      radius = calcRadius(window.innerWidth, window.innerHeight, pitch);
     };
     update();
     window.addEventListener('resize', update);
@@ -200,6 +303,14 @@
 
   $effect(() => {
     if (!cam) return;
+    // Re-read yaw and pitch so this effect re-runs when the orbit angles
+    // change. The camera template binds cam.position to those angles, but
+    // without a matching lookAt re-call, cam.quaternion stays pinned to its
+    // previous orientation — the camera then just slides in space and the
+    // world translates on screen instead of actually rotating around the
+    // pan target.
+    void yaw;
+    void pitch;
     cam.lookAt(panX, 0, panZ);
     // untrack so the read inside camTick++ doesn't register camTick as a dep
     // of this effect. Without untrack, ++ reads-then-writes the same state and
@@ -211,12 +322,23 @@
   });
 
   let dragging = $state(false);
+  let orbiting = $state(false);
   let dragDistance = 0;
   let lastPx = 0;
   let lastPy = 0;
 
   function onPointerDown(e: PointerEvent) {
-    // Only the left button starts a drag. Right click is reserved for cancel.
+    // Middle button → orbit the camera around the current pan target. We
+    // suppress the default (which on Windows would invoke auto-scroll cursor)
+    // and stash the cursor position for delta tracking.
+    if (e.button === 1) {
+      e.preventDefault();
+      orbiting = true;
+      lastPx = e.clientX;
+      lastPy = e.clientY;
+      return;
+    }
+    // Only the left button starts a pan drag. Right click is reserved for cancel.
     if (e.button !== 0) return;
     // NOTE: cruise auto-follow is NOT disabled here — only on confirmed drag
     // (in onPointerMove once distance crosses the click/drag threshold). A
@@ -238,27 +360,51 @@
   }
 
   function onPointerMove(e: PointerEvent) {
-    if (!dragging) return;
+    if (!dragging && !orbiting) return;
     const dx = e.clientX - lastPx;
     const dy = e.clientY - lastPy;
     lastPx = e.clientX;
     lastPy = e.clientY;
+
+    if (orbiting) {
+      // Horizontal drag rotates around +Y. Vertical drag changes elevation,
+      // clamped so the pan math stays well-conditioned (see PITCH_MIN/MAX).
+      yaw -= dx * ORBIT_SENSITIVITY;
+      pitch = Math.max(PITCH_MIN, Math.min(PITCH_MAX, pitch - dy * ORBIT_SENSITIVITY));
+      return;
+    }
+
     dragDistance += Math.hypot(dx, dy);
-    // Drag-the-world math for the fixed iso NE camera. Camera axes:
-    //   cam_right = (1,0,-1)/√2, cam_up_world = (-1,2,-1)/√6
-    panX -= (dx + dy * TILT) / (SQRT2 * ZOOM);
-    panZ += (dx - dy * TILT) / (SQRT2 * ZOOM);
+    // Generalized drag-the-world pan: solve for the y=0 displacement Δ whose
+    // screen projection matches (dx, -dy)/ZOOM pixels under the live camera
+    // basis. Reading cam.matrixWorld lets this work at any yaw/pitch instead
+    // of the hardcoded iso-NE math we used before.
+    if (!cam) return;
+    cam.updateMatrixWorld(true);
+    const m = cam.matrixWorld.elements;
+    const rx = m[0]; const rz = m[2]; // camera +X (right) in world
+    const ux = m[4]; const uz = m[6]; // camera +Y (up) in world
+    const det = rx * uz - rz * ux;
+    if (Math.abs(det) < 1e-6) return; // degenerate (camera looking straight down)
+    const dxw = dx / ZOOM;
+    const dyw = dy / ZOOM;
+    const deltaX = (uz * dxw + rz * dyw) / det;
+    const deltaZ = -(ux * dxw + rx * dyw) / det;
+    panX -= deltaX;
+    panZ -= deltaZ;
   }
 
   function onPointerUp() {
     dragging = false;
+    orbiting = false;
   }
 
   // Safety net: if the user releases the mouse outside the window we still
-  // want the drag to end cleanly.
+  // want both drag modes to end cleanly.
   $effect(() => {
     const reset = () => {
       dragging = false;
+      orbiting = false;
     };
     window.addEventListener('pointerup', reset);
     window.addEventListener('pointercancel', reset);
@@ -426,6 +572,21 @@
     turnIndex++;
     activeTurnShipId = id;
     selectedShipId = id;
+    const ship = ships.find((s) => s.id === id);
+
+    // "Desatado" (out of fuel): the ship can't keep station with the convoy,
+    // so each time its turn comes up it drifts one hex AGAINST the convoy
+    // heading — that's how a static fleet visually simulates being left
+    // behind. No menu opens (it has no propulsion to issue orders to) and
+    // no cruise is paid (the tanks are already empty).
+    if (ship && ship.fuel <= 0) {
+      driftBackward(ship);
+      // Browse mode keeps the stats panel up so the player sees WHY this
+      // ship just slid backward, without the action menu appearing.
+      mode = 'browse';
+      return;
+    }
+
     // mode=null so the action menu (Mover/Acción/Esperar/Cargar) opens —
     // this is the deliberate distinction from "Elegir Barco" (browse mode).
     mode = null;
@@ -433,6 +594,138 @@
     // closes the menu without ordering anything, the ship still burned fuel
     // keeping pace with the convoy this turn.
     consumeCruise(id);
+  }
+
+  // Active impact effects (expanding rings on the water). Each entry has a
+  // unique id so #each can keep components stable while one fades out and
+  // another spawns. `intensity` differentiates the primary impact (the
+  // adrift ship's first hit, dramatic) from chain pushes (half each level,
+  // visually quieter). Components self-remove via onDone.
+  type Impact = { id: string; x: number; z: number; intensity: number };
+  let impacts = $state<Impact[]>([]);
+  function spawnImpact(x: number, z: number, intensity: number) {
+    const id = `impact-${performance.now().toFixed(0)}-${Math.random()
+      .toString(36)
+      .slice(2, 7)}`;
+    impacts = [...impacts, { id, x, z, intensity }];
+  }
+
+  // Pairs (rammer→victim) that have ALREADY collided at least once. Used to
+  // downgrade subsequent rams of the same pair to a small "ongoing contact"
+  // tap instead of replaying the dramatic first-touch shockwave every turn
+  // a fuel-empty ship drifts into the same blocker. Not $state — we never
+  // render off it, just consult it inside driftBackward.
+  const rammedPairs = new Set<string>();
+  const ONGOING_IMPACT_INTENSITY = 0.5;
+
+  // Impacts queued by driftBackward but waiting for the rammer to actually
+  // FINISH sliding to its new hex visually. Without this delay the ring
+  // bloomed at the moment q,r mutated — before the lerp had run — so the
+  // explosion read as "premature". handleShipAnimate flushes the per-ship
+  // queue the first frame it detects the rammer has snapped onto target.
+  type PendingImpact = { x: number; z: number; intensity: number };
+  let pendingImpacts = $state<Record<string, PendingImpact[]>>({});
+  function queueImpactOnArrival(
+    shipId: string,
+    x: number,
+    z: number,
+    intensity: number
+  ) {
+    const list = pendingImpacts[shipId] ?? [];
+    pendingImpacts = {
+      ...pendingImpacts,
+      [shipId]: [...list, { x, z, intensity }],
+    };
+  }
+
+  // Drift a fuel-empty ship one hex against the convoy heading. If the hex
+  // behind is occupied, the rammer CHAINS — it shoves the blocker backward
+  // (recursively, in case there's a whole pileup) and deals HP damage to it
+  // for the collision. The chain always terminates because the board is
+  // effectively infinite in the trailing direction (Board re-centers around
+  // panX/panZ).
+  //
+  // Sets `isAdrift` on every ship in the chain so each one's bow stays
+  // forward while it slides backward (visually "being shoved, not steering").
+  // handleShipAnimate clears the flag once each ship arrives at its new hex.
+  // `intensity` defaults to 1.6 so the canonical first-touch shockwave reads
+  // big. Each recursive call halves it so chain-reaction rings (Pegasus →
+  // SS → Eastwind) get visually quieter the deeper they cascade.
+  //
+  // The function emits impact rings in TWO distinct moments:
+  //   1. After a free drift (no blocker), it checks whether the new hex
+  //      sits directly in front of another ship — that's the "first touch":
+  //      the adrift ship just arrived in the cell ahead of a stationary
+  //      one, BEFORE actually ramming on the next turn. This is the
+  //      user-defined "primer impacto" and gets the full intensity.
+  //   2. When a chain push happens (rammer drifts INTO an occupied hex),
+  //      it spawns a smaller ongoing-contact ripple — the pair has already
+  //      been registered from the first-touch neighbor check the previous
+  //      turn, so the dramatic ring doesn't replay every turn the rammer
+  //      drags the same victim. Fallback: if for some reason the pair was
+  //      NEVER neighbor-detected (e.g. they started adjacent at boot), the
+  //      first chain push uses the full intensity instead.
+  function driftBackward(ship: Ship, intensity = 1.6) {
+    const tq = ship.q - CONVOY_HEADING.dq;
+    const tr = ship.r - CONVOY_HEADING.dr;
+    // Submerged subs DON'T count as blockers — the adrift hull passes
+    // above them. They neither get rammed nor stop the drift.
+    const blocker = ships.find(
+      (s) => s.id !== ship.id && !s.submerged && s.q === tq && s.r === tr
+    );
+    if (blocker) {
+      // Chain push branch.
+      driftBackward(blocker, intensity * 0.5);
+      const dmg = SHIP_CLASS_STATS[ship.shipClass].ramDamage;
+      blocker.hp = Math.max(0, blocker.hp - dmg);
+      const pairKey = ship.id + '->' + blocker.id;
+      let visualIntensity: number;
+      if (rammedPairs.has(pairKey)) {
+        visualIntensity = ONGOING_IMPACT_INTENSITY;
+      } else {
+        // Pair never registered as adjacent before — happens when ships
+        // start the game already adjacent and the very first drift is a
+        // chain push. Treat it as the canonical first impact.
+        rammedPairs.add(pairKey);
+        visualIntensity = intensity;
+      }
+      // Ring lands on the VICTIM's new hex — it's the ship taking the HP
+      // hit, so the visual cue should mark the wound, not the rammer.
+      // blocker.q,r were already mutated by the recursive driftBackward
+      // call above to its post-shove position.
+      const wp = axialToWorld(blocker.q, blocker.r, TILE_SIZE);
+      queueImpactOnArrival(ship.id, wp.x, wp.z, visualIntensity);
+    }
+    ship.isAdrift = true;
+    ship.q = tq;
+    ship.r = tr;
+
+    // First-touch neighbor check: only meaningful after a CLEAN drift
+    // (no chain push above). Looks for a ship sitting directly behind our
+    // new hex in the drift direction — that's the "I just glided up to
+    // someone's nose" moment. Big impact fires once per pair; the next
+    // turn's chain push will see the pair in rammedPairs and downgrade.
+    if (!blocker) {
+      const nextQ = tq - CONVOY_HEADING.dq;
+      const nextR = tr - CONVOY_HEADING.dr;
+      // Submerged subs are invisible to the first-touch detection too —
+      // they don't trigger the dramatic shockwave when an adrift ship
+      // glides up next to their hex.
+      const neighbor = ships.find(
+        (s) =>
+          s.id !== ship.id && !s.submerged && s.q === nextQ && s.r === nextR
+      );
+      if (neighbor) {
+        const pairKey = ship.id + '->' + neighbor.id;
+        if (!rammedPairs.has(pairKey)) {
+          rammedPairs.add(pairKey);
+          // Same rule: ring on the neighbor (the one being touched), not
+          // on the adrift ship that arrived next to it.
+          const wp = axialToWorld(neighbor.q, neighbor.r, TILE_SIZE);
+          queueImpactOnArrival(ship.id, wp.x, wp.z, intensity);
+        }
+      }
+    }
   }
 
   // Queue panel rows. `state` tells the UI how to render each entry: 'done'
@@ -462,6 +755,7 @@
 <div
   class="scene"
   class:dragging
+  class:orbiting
   onpointerdown={onPointerDown}
   onpointermove={onPointerMove}
   onpointerup={onPointerUp}
@@ -472,7 +766,11 @@
     <T.OrthographicCamera
       bind:ref={cam}
       makeDefault
-      position={[20 + panX, 20, 20 + panZ]}
+      position={[
+        panX + Math.sin(yaw) * ORBIT_RADIUS * Math.cos(pitch),
+        ORBIT_RADIUS * Math.sin(pitch),
+        panZ + Math.cos(yaw) * ORBIT_RADIUS * Math.cos(pitch),
+      ]}
       zoom={ZOOM}
       near={0.1}
       far={500}
@@ -495,20 +793,63 @@
       {selectedQ}
       {selectedR}
       {reachableHexes}
+      interactive={!orbiting}
       onTileClick={handleTileClick}
     />
+    <!-- Foam-streak particle field. Drifts opposite to CONVOY_HEADING_WORLD
+         to sell the illusion that the convoy is moving forward, even though
+         the ships themselves are stationary on the board. -->
+    <OceanCurrents
+      centerX={panX}
+      centerZ={panZ}
+      headingX={CONVOY_HEADING_WORLD.x}
+      headingZ={CONVOY_HEADING_WORLD.z}
+      y={0.5}
+      radius={28}
+    />
     {#each ships as ship (ship.id)}
-      {#if ship.shipClass === 'tanker'}
+      {#if ship.shipClass === 'submarine'}
+        <Submarine
+          q={ship.q}
+          r={ship.r}
+          tileSize={TILE_SIZE}
+          scale={SHIP_CLASS_STATS[ship.shipClass].visualScale}
+          submerged={ship.submerged}
+          periscopeUp={ship.periscopeUp}
+          showWake={ship.fuel > 0}
+          onclick={() => handleShipClick(ship.id)}
+          onAnimate={(x, z) => handleShipAnimate(ship.id, x, z)}
+          forwardX={CONVOY_HEADING_WORLD.x}
+          forwardZ={CONVOY_HEADING_WORLD.z}
+          forceForward={ship.isAdrift}
+        />
+      {:else if ship.shipClass === 'submarineIx'}
+        <SubmarineIX
+          q={ship.q}
+          r={ship.r}
+          tileSize={TILE_SIZE}
+          scale={SHIP_CLASS_STATS[ship.shipClass].visualScale}
+          submerged={ship.submerged}
+          periscopeUp={ship.periscopeUp}
+          showWake={ship.fuel > 0}
+          onclick={() => handleShipClick(ship.id)}
+          onAnimate={(x, z) => handleShipAnimate(ship.id, x, z)}
+          forwardX={CONVOY_HEADING_WORLD.x}
+          forwardZ={CONVOY_HEADING_WORLD.z}
+          forceForward={ship.isAdrift}
+        />
+      {:else if ship.shipClass === 'tanker'}
         <Tanker
           q={ship.q}
           r={ship.r}
           tileSize={TILE_SIZE}
           scale={SHIP_CLASS_STATS[ship.shipClass].visualScale}
-          showWake
+          showWake={ship.fuel > 0}
           onclick={() => handleShipClick(ship.id)}
           onAnimate={(x, z) => handleShipAnimate(ship.id, x, z)}
           forwardX={CONVOY_HEADING_WORLD.x}
           forwardZ={CONVOY_HEADING_WORLD.z}
+          forceForward={ship.isAdrift}
         />
       {:else if ship.shipClass === 'cargo'}
         <Cargo
@@ -516,11 +857,12 @@
           r={ship.r}
           tileSize={TILE_SIZE}
           scale={SHIP_CLASS_STATS[ship.shipClass].visualScale}
-          showWake
+          showWake={ship.fuel > 0}
           onclick={() => handleShipClick(ship.id)}
           onAnimate={(x, z) => handleShipAnimate(ship.id, x, z)}
           forwardX={CONVOY_HEADING_WORLD.x}
           forwardZ={CONVOY_HEADING_WORLD.z}
+          forceForward={ship.isAdrift}
         />
       {:else}
         <Warship
@@ -528,18 +870,34 @@
           r={ship.r}
           tileSize={TILE_SIZE}
           scale={SHIP_CLASS_STATS[ship.shipClass].visualScale}
-          showWake
+          showWake={ship.fuel > 0}
           onclick={() => handleShipClick(ship.id)}
           onAnimate={(x, z) => handleShipAnimate(ship.id, x, z)}
           forwardX={CONVOY_HEADING_WORLD.x}
           forwardZ={CONVOY_HEADING_WORLD.z}
+          forceForward={ship.isAdrift}
         />
       {/if}
+    {/each}
+    <!-- Collision shockwaves. Each ring self-removes via onDone after its
+         expansion animation finishes; spawning happens in driftBackward. -->
+    {#each impacts as imp (imp.id)}
+      <ImpactRing
+        x={imp.x}
+        z={imp.z}
+        intensity={imp.intensity}
+        onDone={() => {
+          impacts = impacts.filter((i) => i.id !== imp.id);
+        }}
+      />
     {/each}
   </Canvas>
 </div>
 
 <div class="bottom-bar">
+  <button class="recenter-btn" onclick={resetView} aria-label="Restaurar la vista isométrica original">
+    <span aria-hidden="true">⌂</span> Vista Original
+  </button>
   <button class="recenter-btn" onclick={recenterOnShip} aria-label="Seleccionar el siguiente barco de la flota">
     <span aria-hidden="true">⊙</span> Elegir Barco
   </button>
@@ -601,7 +959,12 @@
   }
   :global(body) {
     min-height: 100vh;
-    background: linear-gradient(135deg, #FF8C42 0%, #C2410C 100%);
+    /* Ocean-blue gradient behind the canvas. When the player tilts/rotates
+       the camera to angles that briefly show past the hex tiling, the gap
+       blends into the same blue family as the cell sides instead of flashing
+       the original orange app background. Tones picked from the (commented)
+       original sea palette in hex.ts so the world feels seamless. */
+    background: linear-gradient(135deg, #1e5f8a 0%, #0a3d62 100%);
     background-attachment: fixed;
   }
   .scene {
@@ -611,6 +974,9 @@
   }
   .scene.dragging {
     cursor: grabbing;
+  }
+  .scene.orbiting {
+    cursor: move;
   }
   .bottom-bar {
     position: fixed;

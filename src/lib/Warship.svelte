@@ -65,11 +65,15 @@
     color: '#e8eef2',
     transparent: true,
     opacity: 0.55,
+    // depthWrite stays off so foam doesn't poison the depth buffer for
+    // later transparent passes. depthTest is ON so the wake gets correctly
+    // OCCLUDED by any opaque ship hull in front of it — without this, a
+    // teammate's foam would draw over our own ship since the transparent
+    // bucket renders after opaque regardless of renderOrder. The wake may
+    // briefly clip behind wave crests, but the amplitude is small enough
+    // that it reads as "foam dipping into a wave" rather than a bug.
     depthWrite: false,
-    // depthTest off so adjacent wave peaks don't occlude the foam — same
-    // sandwich trick as the gold outline. Render order 1 (between hex and ship)
-    // means ships still cover the wake where they overlap.
-    depthTest: false,
+    depthTest: true,
     // Visible from both sides so vertex winding is irrelevant.
     side: DoubleSide,
   });
@@ -82,6 +86,13 @@
   const WAKE_LEN_AMP = 0.18;
   const WAKE_OPACITY_BASE = 0.55;
   const WAKE_OPACITY_AMP = 0.18;
+  // Wake-buildup factor: 0 while the ship is parked/straightening, lerps up
+  // to 1 once it starts moving again. Multiplied into the wake's pulse-driven
+  // opacity so the foam fades IN gradually after every move (sells the
+  // impression of water being churned up by re-engaging propellers). The
+  // fade-out is still instant — a stopped ship has no foam to linger behind.
+  let wakeBuildup = 1;
+  const WAKE_BUILDUP_RATE = 1.2; // ~0.6 sec to reach ~50%, ~1.5 sec to ~85%
 
   // Target world position derived from the current (q, r) prop. Whenever the
   // user clicks a new destination, this updates and the animation chases it.
@@ -182,11 +193,17 @@
     // re-alignment, so the wake should vanish.
     if (wakeRef && showWake) {
       if (isStraightening) {
+        // Disappear immediately when the ship parks (no thrust = no foam).
+        wakeBuildup = 0;
         wakeMaterial.opacity = 0;
       } else {
+        // Lerp buildup toward full while moving — gives a perceptible
+        // build-up phase right after departure / right after enderezamiento.
+        wakeBuildup += (1 - wakeBuildup) * Math.min(WAKE_BUILDUP_RATE * delta, 1);
         const pulse = Math.sin(elapsed * WAKE_PULSE_FREQ + phase);
         wakeRef.scale.z = WAKE_LEN_BASE + WAKE_LEN_AMP * pulse;
-        wakeMaterial.opacity = WAKE_OPACITY_BASE + WAKE_OPACITY_AMP * pulse;
+        wakeMaterial.opacity =
+          (WAKE_OPACITY_BASE + WAKE_OPACITY_AMP * pulse) * wakeBuildup;
       }
     }
 
@@ -253,15 +270,17 @@
   </T.Mesh>
 
   <!-- Foam wake (only visible when ship is auto-moving with the convoy).
-       Positioned just past the stern (hull ends at z=0.7) and below the hull
-       (hull bottom ≈ y=-0.09) so the pulse animation stretches only the back
-       tip without ever creeping into the visible hull. -->
+       Positioned just past the stern (hull ends at z=0.7). Y lifted to +0.05
+       (was -0.10) so the wake's world height stays above the hex wave-crest
+       max (~0.46) — otherwise depthTest=true would let nearby high-wave hex
+       tops occlude the foam intermittently. The base ship Y is high enough
+       that this still reads as surface foam rather than floating above. -->
   {#if showWake}
     <T.Mesh
       bind:ref={wakeRef}
       geometry={wakeGeometry}
       material={wakeMaterial}
-      position={[0, -0.10, 0.75]}
+      position={[0, 0.05, 0.75]}
       renderOrder={1}
     />
   {/if}

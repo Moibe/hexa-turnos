@@ -58,8 +58,10 @@
     color: '#e8eef2',
     transparent: true,
     opacity: 0.6,
+    // depthTest on so foam gets clipped behind any opaque hull in front
+    // (see Warship.svelte for the rationale).
     depthWrite: false,
-    depthTest: false,
+    depthTest: true,
     side: DoubleSide,
   });
   let wakeRef = $state.raw<Mesh | undefined>(undefined);
@@ -68,6 +70,10 @@
   const WAKE_LEN_AMP = 0.24;
   const WAKE_OPACITY_BASE = 0.6;
   const WAKE_OPACITY_AMP = 0.22;
+  // Wake-buildup factor — see Warship.svelte. Slowest in the fleet: a fully
+  // laden tanker takes the longest to churn up a visible foam trail.
+  let wakeBuildup = 1;
+  const WAKE_BUILDUP_RATE = 0.7;
 
   const target = $derived(axialToWorld(q, r, tileSize));
   const baseY = $derived(tileHeight + 0.10);
@@ -137,11 +143,14 @@
 
     if (wakeRef && showWake) {
       if (isStraightening) {
+        wakeBuildup = 0;
         wakeMaterial.opacity = 0;
       } else {
+        wakeBuildup += (1 - wakeBuildup) * Math.min(WAKE_BUILDUP_RATE * delta, 1);
         const pulse = Math.sin(elapsed * WAKE_PULSE_FREQ + phase);
         wakeRef.scale.z = WAKE_LEN_BASE + WAKE_LEN_AMP * pulse;
-        wakeMaterial.opacity = WAKE_OPACITY_BASE + WAKE_OPACITY_AMP * pulse;
+        wakeMaterial.opacity =
+          (WAKE_OPACITY_BASE + WAKE_OPACITY_AMP * pulse) * wakeBuildup;
       }
     }
 
@@ -255,13 +264,14 @@
     <T.MeshStandardMaterial color="#2a2a2a" flatShading />
   </T.Mesh>
 
-  <!-- Foam wake -->
+  <!-- Foam wake — Y lifted to +0.05 so depthTest doesn't let wave crests
+       occlude the foam (see Warship.svelte for full rationale). -->
   {#if showWake}
     <T.Mesh
       bind:ref={wakeRef}
       geometry={wakeGeometry}
       material={wakeMaterial}
-      position={[0, -0.12, 1.05]}
+      position={[0, 0.05, 1.05]}
       renderOrder={1}
     />
   {/if}
